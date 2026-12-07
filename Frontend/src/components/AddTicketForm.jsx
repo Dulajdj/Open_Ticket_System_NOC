@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import api from '../api';
 import { useTechnicians } from '../technicians';
+import { useOperators } from '../operators';
 import { 
   User, Building2, Ticket, FileText, Activity, 
-  Wrench, Calendar, Clock, CheckCircle2, UserCheck, PlusCircle, ShieldAlert, X
+  Wrench, Calendar, Clock, CheckCircle2, UserCheck, PlusCircle, ShieldAlert, X, Pencil
 } from 'lucide-react';
+import ManageTechniciansModal from './ManageTechniciansModal';
 
 const EMPTY_FORM = {
   ticketId: '',
@@ -23,9 +25,13 @@ const EMPTY_FORM = {
 
 const AddTicketForm = ({ onTicketAdded, onCancel }) => {
   const [formData, setFormData] = useState({ ...EMPTY_FORM });
-  const { technicians, addTechnician } = useTechnicians();
+  const { technicians, technicianList, addTechnician, renameTechnician, deleteTechnician } = useTechnicians();
+  const [showManageTechnicians, setShowManageTechnicians] = useState(false);
   const [newTechnician, setNewTechnician] = useState('');
   const [technicianError, setTechnicianError] = useState('');
+  const { operators, addOperator } = useOperators();
+  const [newOperator, setNewOperator] = useState('');
+  const [operatorError, setOperatorError] = useState('');
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState(null);
 
@@ -33,13 +39,40 @@ const AddTicketForm = ({ onTicketAdded, onCancel }) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
   };
 
-  const handleAddTechnician = () => {
+  const handleAddTechnician = async () => {
     if (!newTechnician.trim()) return;
-    const { name, existed } = addTechnician(newTechnician);
+    const { name, existed, error } = await addTechnician(newTechnician);
+    if (error) { setTechnicianError(error); return; }
     // Same person already listed (e.g. "Mr.Yohan" vs "Mr Yohan") → select the existing name
-    setFormData({ ...formData, assignedTechnician: name });
+    setFormData((prev) => ({ ...prev, assignedTechnician: name }));
     setNewTechnician('');
     setTechnicianError(existed ? `Already in the list as "${name}" — selected it.` : '');
+  };
+
+  // Keep the form's selection in step with a rename / delete in the manage dialog
+  const handleRenameTechnician = async (id, newName) => {
+    const oldName = technicianList.find((t) => t._id === id)?.name;
+    const res = await renameTechnician(id, newName);
+    if (!res.error && oldName) {
+      setFormData((prev) => (prev.assignedTechnician === oldName ? { ...prev, assignedTechnician: res.name } : prev));
+    }
+    return res;
+  };
+
+  const handleDeleteTechnician = async (id) => {
+    const res = await deleteTechnician(id);
+    if (!res.error) {
+      setFormData((prev) => (prev.assignedTechnician === res.name ? { ...prev, assignedTechnician: '' } : prev));
+    }
+    return res;
+  };
+
+  const handleAddOperator = () => {
+    if (!newOperator.trim()) return;
+    const { name, existed } = addOperator(newOperator);
+    setFormData({ ...formData, fitOperator: name });
+    setNewOperator('');
+    setOperatorError(existed ? `Already in the list as "${name}" — selected it.` : '');
   };
 
   // Wipe all fields and clear any status message
@@ -195,6 +228,9 @@ const AddTicketForm = ({ onTicketAdded, onCancel }) => {
                   <button type="button" onClick={handleAddTechnician} className="px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors" title="Add technician">
                     <PlusCircle size={16} />
                   </button>
+                  <button type="button" onClick={() => setShowManageTechnicians(true)} className="px-3 py-2 rounded-lg bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200 transition-colors" title="Edit / delete technicians">
+                    <Pencil size={16} />
+                  </button>
                 </div>
                 {technicianError && <p className="mt-1 text-xs text-rose-600">{technicianError}</p>}
               </div>
@@ -203,10 +239,23 @@ const AddTicketForm = ({ onTicketAdded, onCancel }) => {
                 <div className={iconWrapper}><UserCheck size={18}/></div>
                 <select name="fitOperator" value={formData.fitOperator} onChange={handleChange} className={inputClass}>
                   <option value="">Unassigned</option>
-                  {['Induwara','Navod','Viraj','Hansa','Tharindi','Isuka','Sahan','Nusri','Dilina','Pasindu','Bashitha','Prageeth'].map(op => (
+                  {operators.map(op => (
                     <option key={op} value={op}>{op}</option>
                   ))}
                 </select>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    value={newOperator}
+                    onChange={(e) => { setNewOperator(e.target.value); setOperatorError(''); }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddOperator(); } }}
+                    placeholder="Add new operator"
+                    className="min-w-0 flex-1 px-3 py-2 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all text-slate-700 text-xs"
+                  />
+                  <button type="button" onClick={handleAddOperator} className="px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors" title="Add operator">
+                    <PlusCircle size={16} />
+                  </button>
+                </div>
+                {operatorError && <p className="mt-1 text-xs text-rose-600">{operatorError}</p>}
               </div>
               <div className="relative group">
                 <label className={labelClass}><ShieldAlert size={14}/> SLA Violated</label>
@@ -283,6 +332,15 @@ const AddTicketForm = ({ onTicketAdded, onCancel }) => {
           </div>
         </form>
       </div>
+
+      {showManageTechnicians && (
+        <ManageTechniciansModal
+          technicianList={technicianList}
+          renameTechnician={handleRenameTechnician}
+          deleteTechnician={handleDeleteTechnician}
+          onClose={() => setShowManageTechnicians(false)}
+        />
+      )}
     </div>
   );
 };

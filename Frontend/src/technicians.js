@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import api from './api';
 
 // Same comparison rule as Backend/utils/technicians.js: case, punctuation,
@@ -9,57 +9,105 @@ export const technicianKey = (value) => String(value || '')
   .trim()
   .replace(/^(mr|ms|mrs|miss)\s+/, '');
 
-const STORAGE_KEY = 'assignedTechnicians';
+// Names added before the list moved to the server were kept in this browser.
+const LEGACY_STORAGE_KEY = 'assignedTechnicians';
 
-const readStored = () => {
+const readLegacy = () => {
   try {
-    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+    const stored = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || '[]');
     return Array.isArray(stored) ? stored.filter((n) => typeof n === 'string') : [];
   } catch {
     return [];
   }
 };
 
-// Keeps the first spelling of each person, drops later duplicates
-export const dedupeTechnicians = (names) => {
-  const seen = new Set();
-  return names.filter((name) => {
-    const key = technicianKey(name);
-    if (!key || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+// Push old browser-only names to the server once, then forget them
+const migrateLegacy = async (serverList) => {
+  const legacy = readLegacy();
+  if (!legacy.length) return false;
+  const known = new Set(serverList.map((t) => technicianKey(t.name)));
+  const missing = legacy.filter((n) => technicianKey(n) && !known.has(technicianKey(n)));
+  for (const name of missing) {
+    try { await api.post('/tickets/technicians', { name }); } catch { /* duplicate or offline */ }
+  }
+  try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch { /* ignore */ }
+  return missing.length > 0;
 };
 
-// Technician list for dropdowns: server list (canonical names) first, then any
-// names added locally that the server doesn't know yet.
+const errorText = (err, fallback) => err?.response?.data?.message || fallback;
+
+// Technician list for dropdowns, stored on the server.
+// `technicians` = names; `technicianList` = [{ _id, name }] for editing.
 export const useTechnicians = () => {
-  const [technicians, setTechnicians] = useState(() => dedupeTechnicians(readStored()));
+  const [technicianList, setTechnicianList] = useState([]);
+
+  const reload = useCallback(async () => {
+    try {
+      const res = await api.get('/tickets/technicians');
+      if (Array.isArray(res.data)) setTechnicianList(res.data);
+      return res.data;
+    } catch (err) {
+      console.error('Failed to load technicians', err);
+      return null;
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    api.get('/tickets/technicians')
-      .then((res) => {
-        if (cancelled || !Array.isArray(res.data)) return;
-        setTechnicians(dedupeTechnicians([...res.data, ...readStored()]));
-      })
-      .catch((err) => console.error('Failed to load technicians', err));
+    (async () => {
+      const list = await reload();
+      if (!cancelled && Array.isArray(list) && await migrateLegacy(list) && !cancelled) reload();
+    })();
     return () => { cancelled = true; };
-  }, []);
+  }, [reload]);
 
   // Returns the existing spelling if this person is already listed, else adds them
-  const addTechnician = (rawName) => {
+  const addTechnician = async (rawName) => {
     const name = String(rawName || '').replace(/\s+/g, ' ').trim();
     if (!name) return { name: '', existed: false };
-    const existing = technicians.find((t) => technicianKey(t) === technicianKey(name));
-    if (existing) return { name: existing, existed: true };
-    const updated = [...technicians, name];
-    setTechnicians(updated);
+    const existing = technicianList.find((t) => technicianKey(t.name) === technicianKey(name));
+    if (existing) return { name: existing.name, existed: true };
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(dedupeTechnicians([...readStored(), name])));
-    } catch { /* storage unavailable — list still updated for this session */ }
-    return { name, existed: false };
+      const res = await api.post('/tickets/technicians', { name });
+      setTechnicianList((list) => [...list, res.data]);
+      return { name: res.data.name, existed: false };
+    } catch (err) {
+      const dup = err?.response?.status === 409 && err.response.data?.technician;
+      if (dup) return { name: dup.name, existed: true };
+      return { name: '', existed: false, error: errorText(err, 'Could not add technician.') };
+    }
   };
 
-  return { technicians, addTechnician };
+  const renameTechnician = async (id, rawName) => {
+    const name = String(rawName || '').replace(/\s+/g, ' ').trim();
+    if (!name) return { error: 'Name cannot be empty.' };
+    try {
+      const res = await api.put(`/tickets/technicians/${id}`, { name });
+      setTechnicianList((list) => list.map((t) => (t._id === id ? { ...t, name: res.data.name } : t)));
+      return res.data;
+    } catch (err) {
+      return { error: errorText(err, 'Could not rename technician.') };
+    }
+  };
+
+  const deleteTechnician = async (id) => {
+    try {
+      const res = await api.delete(`/tickets/technicians/${id}`);
+      setTechnicianList((list) => list.filter((t) => t._id !== id));
+      return res.data;
+    } catch (err) {
+      return { error: errorText(err, 'Could not delete technician.') };
+    }
+  };
+
+  const technicians = useMemo(() => technicianList.map((t) => t.name), [technicianList]);
+
+  return {
+    technicians,
+    technicianList,
+    addTechnician,
+    renameTechnician,
+    deleteTechnician,
+    reload,
+  };
 };

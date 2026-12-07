@@ -67,6 +67,9 @@ const CATEGORY_NAMES = {
   rdb: 'RDB Bank',
 };
 
+// Banks that have their own tab, so their tickets are not shown under FIT
+const BANK_TAB_NAMES = ["People's Bank", 'HDFC Bank'];
+
 const STATUS_COLORS = {
   // "Classic" set
   Assigned: '#dc2626',      // red    — new / waiting
@@ -173,7 +176,12 @@ const Dashboard = ({ activeCategory, setActiveCategory }) => {
     else if (activeCategory === 'hdfc') url += `/bank/${encodeURIComponent('HDFC Bank')}`;
     try {
       const res = await api.get(url);
-      setTickets(Array.isArray(res.data) ? res.data : []);
+      let list = Array.isArray(res.data) ? res.data : [];
+      // FIT tab: leave out bank tickets — they have their own tabs
+      if (activeCategory === 'daily' || activeCategory === 'FIT') {
+        list = list.filter((t) => !BANK_TAB_NAMES.includes(t.bankName));
+      }
+      setTickets(list);
     } catch (err) {
       console.error(err);
     } finally {

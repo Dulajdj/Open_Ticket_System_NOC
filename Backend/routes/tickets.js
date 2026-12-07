@@ -3,7 +3,8 @@ const XLSX = require('xlsx-js-style');
 const router = express.Router();
 const Ticket = require('../models/Ticket');
 const { buildTicketExportFilter, buildExportFileName } = require('../utils/exportFilters');
-const { TECHNICIAN_NAMES, normalizeTechnician } = require('../utils/technicians');
+const Technician = require('../models/Technician');
+const { TECHNICIAN_NAMES, technicianKey, normalizeTechnician } = require('../utils/technicians');
 
 const EXPORT_COLUMNS = ['Ticket ID', 'Subject', 'Technician', 'Create Date', 'End Date', 'Requester', 'Status', 'SLA Violated'];
 const TECHNICIAN_STATUSES = ['Assigned', 'In Progress', 'Resolved', 'Closed'];
@@ -85,7 +86,7 @@ router.post('/', async (req, res) => {
 
     // One spelling per technician (prevents "Mr." / "Mr" / typo duplicates)
     if (ticketData.assignedTechnician !== undefined) {
-      ticketData.assignedTechnician = normalizeTechnician(ticketData.assignedTechnician);
+      ticketData.assignedTechnician = await resolveTechnician(ticketData.assignedTechnician);
     }
 
     // Sync createdDate → dateCreated
@@ -234,16 +235,116 @@ router.post('/export', async (req, res) => {
   }
 });
 
-// Technician list for dropdowns: the canonical list plus any other (normalized)
-// name already used on a ticket. Must stay above '/:id'.
+// ── Technician list (stored in MongoDB, editable from the UI) ──────────────
+// All '/technicians' routes must stay above '/:id'.
+
+// First use: fill the collection with the canonical list plus any other
+// (normalized) name already used on a ticket, so nothing disappears.
+const ensureTechniciansSeeded = async () => {
+  if (await Technician.estimatedDocumentCount() > 0) return;
+  const used = await Ticket.distinct('assignedTechnician');
+  const known = new Set(TECHNICIAN_NAMES);
+  const extra = [...new Set(used.map(normalizeTechnician))]
+    .filter((name) => name && !known.has(name))
+    .sort((a, b) => a.localeCompare(b));
+  const seen = new Set();
+  const docs = [...TECHNICIAN_NAMES, ...extra]
+    .filter((name) => {
+      const key = technicianKey(name);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((name, i) => ({ name, key: technicianKey(name), order: i }));
+  try {
+    await Technician.insertMany(docs, { ordered: false });
+  } catch (err) {
+    if (err.code !== 11000) throw err; // a parallel request seeded first
+  }
+};
+
+const cleanName = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+
+// Name to store on a ticket: the editable list wins (so a rename sticks),
+// then the built-in alias map, then the tidied input.
+const resolveTechnician = async (value) => {
+  const raw = cleanName(value);
+  if (!raw) return '';
+  const direct = await Technician.findOne({ key: technicianKey(raw) }, 'name').lean();
+  if (direct) return direct.name;
+  const normalized = normalizeTechnician(raw);
+  const viaAlias = await Technician.findOne({ key: technicianKey(normalized) }, 'name').lean();
+  return viaAlias ? viaAlias.name : normalized;
+};
+
+// Ticket field values that belong to this technician (any spelling)
+const ticketNamesFor = async (name) => {
+  const key = technicianKey(name);
+  const used = await Ticket.distinct('assignedTechnician');
+  return used.filter((v) => v && (technicianKey(v) === key || normalizeTechnician(v) === name));
+};
+
 router.get('/technicians', async (req, res) => {
   try {
-    const used = await Ticket.distinct('assignedTechnician');
-    const known = new Set(TECHNICIAN_NAMES);
-    const extra = [...new Set(used.map(normalizeTechnician))]
-      .filter((name) => name && !known.has(name))
-      .sort((a, b) => a.localeCompare(b));
-    res.json([...TECHNICIAN_NAMES, ...extra]);
+    await ensureTechniciansSeeded();
+    const list = await Technician.find({}, 'name').sort({ order: 1, createdAt: 1 }).lean();
+    res.json(list.map(({ _id, name }) => ({ _id, name })));
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.post('/technicians', async (req, res) => {
+  try {
+    await ensureTechniciansSeeded();
+    const name = cleanName(req.body?.name);
+    const key = technicianKey(name);
+    if (!key) return res.status(400).json({ message: 'Technician name is required.' });
+    const existing = await Technician.findOne({ key }).lean();
+    if (existing) return res.status(409).json({ message: `Already in the list as "${existing.name}".`, technician: existing });
+    const last = await Technician.findOne({}, 'order').sort({ order: -1 }).lean();
+    const created = await Technician.create({ name, key, order: (last?.order ?? -1) + 1 });
+    res.status(201).json({ _id: created._id, name: created.name });
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+// Rename: also updates every ticket that uses the old name (any spelling)
+router.put('/technicians/:techId', async (req, res) => {
+  try {
+    const tech = await Technician.findById(req.params.techId);
+    if (!tech) return res.status(404).json({ message: 'Technician not found.' });
+    const name = cleanName(req.body?.name);
+    const key = technicianKey(name);
+    if (!key) return res.status(400).json({ message: 'Technician name is required.' });
+    const clash = await Technician.findOne({ key, _id: { $ne: tech._id } }).lean();
+    if (clash) return res.status(409).json({ message: `"${clash.name}" is already in the list.` });
+
+    const oldName = tech.name;
+    const oldValues = await ticketNamesFor(oldName);
+    tech.name = name;
+    tech.key = key;
+    await tech.save();
+    const result = oldValues.length
+      ? await Ticket.updateMany({ assignedTechnician: { $in: oldValues } }, { $set: { assignedTechnician: name } })
+      : { modifiedCount: 0 };
+    res.json({ _id: tech._id, name, oldName, ticketsUpdated: result.modifiedCount });
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+// Delete: removes the name from the list only; existing tickets keep it
+router.delete('/technicians/:techId', async (req, res) => {
+  try {
+    const tech = await Technician.findByIdAndDelete(req.params.techId);
+    if (!tech) return res.status(404).json({ message: 'Technician not found.' });
+    const oldValues = await ticketNamesFor(tech.name);
+    const ticketCount = oldValues.length
+      ? await Ticket.countDocuments({ assignedTechnician: { $in: oldValues } })
+      : 0;
+    res.json({ message: 'Technician removed from the list.', name: tech.name, ticketCount });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -275,7 +376,7 @@ router.put('/:id', async (req, res) => {
 
     // One spelling per technician (prevents "Mr." / "Mr" / typo duplicates)
     if (updateData.assignedTechnician !== undefined) {
-      updateData.assignedTechnician = normalizeTechnician(updateData.assignedTechnician);
+      updateData.assignedTechnician = await resolveTechnician(updateData.assignedTechnician);
     }
 
     // Sync createdDate → dateCreated
